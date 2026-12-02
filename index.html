@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вероятность роста до конца сессии</title>
+<style>
+ body{font-family:-apple-system,'Segoe UI',Roboto,Arial,sans-serif;max-width:900px;margin:0 auto;padding:16px;background:#f7f7f9;color:#222}
+ h1{font-size:1.4em} h2{font-size:1.15em;margin-top:28px}
+ section{background:#fff;border-radius:12px;padding:16px 20px;margin:14px 0;box-shadow:0 1px 4px rgba(0,0,0,.07)}
+ button{background:#3b5bdb;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:14px;cursor:pointer;margin:4px 6px 4px 0}
+ button:disabled{background:#b9c0d4;cursor:default}
+ button.ghost{background:#fff;color:#3b5bdb;border:1px solid #3b5bdb}
+ select{padding:7px;border-radius:6px;border:1px solid #ccc;font-size:14px}
+ table{border-collapse:collapse;width:100%;font-size:13px;margin-top:10px}
+ th,td{border-bottom:1px solid #e6e6ea;padding:6px 8px;text-align:left;vertical-align:top}
+ th{background:#f0f1f6}
+ .ok{color:#1a7f37;font-weight:600}.bad{color:#c0392b;font-weight:600}.wait{color:#8a8f98}
+ .muted{color:#8a8f98;font-size:12px}
+ .card{border:1px solid #e6e6ea;border-radius:10px;padding:12px;margin-top:10px}
+ .prob{font-size:1.7em;font-weight:700}
+ .note{font-size:12px;color:#8a8f98}
+ input[type=number]{padding:7px;border-radius:6px;border:1px solid #ccc;width:90px}
+</style>
+</head>
+<body>
+<h1>Вероятность роста до конца сессии</h1>
+<p class="muted">Акции-маятники · источники: публичный API Московской биржи (два хоста) и Yahoo Finance · всё считается в браузере · не является инвестиционной рекомендацией</p>
+
+<section>
+<h2>1. Тест соединения</h2>
+<p class="muted">Проверяет, какой источник отдаёт свечи в вашем браузере. Прокси не используются.</p>
+<button id="btnTest" onclick="runTest()">Тест соединения</button>
+<div id="testOut" class="muted">Не проверено.</div>
+</section>
+
+<section>
+<h2>2. Обучение модели и таблица загрузки</h2>
+<p class="muted">Скачивается внутридневная история, считаются признаки (падение с открытия, отскок от минимума, позиция в диапазоне, импульс, время дня) и обучается логистическая регрессия.</p>
+Глубина истории:
+<select id="depth">
+ <option value="0.5" selected>0,5 года (быстро)</option>
+ <option value="1">1 год</option>
+ <option value="2">2 года (на Yahoo — максимум ~60 дней)</option>
+</select>
+<button id="btnTrain" onclick="train()">Собрать данные и обучить</button>
+<button class="ghost" onclick="resetModel()">Сбросить модель</button>
+<div id="trainStatus" class="muted">Модель не обучена.</div>
+<table id="tbl" style="display:none"><thead><tr>
+<th>Тикер</th><th>Статус</th><th>Дней</th><th>Наблюдений</th><th>Источник</th><th>Ошибка</th>
+</tr></thead><tbody id="tbody"></tbody></table>
+</section>
+
+<section>
+<h2>3. Частоты похожих дней (эмпирика)</h2>
+<div id="bucketOut" class="muted">Пока не обучено.</div>
+</section>
+
+<section>
+<h2>4. Прогноз на сейчас</h2>
+<select id="predTicker"></select>
+<button id="btnPred" onclick="predictNow()">Рассчитать вероятность</button>
+<div id="predOut" class="muted">Работает во время сессии и после её закрытия (покажет последний торговый день).</div>
+</section>
+
+<section>
+<h2>5. Проверка точности (backtest)</h2>
+<p class="muted">Точность модели сравнивается с наивной стратегией «угадывать самый частый исход».</p>
+<button id="btnBt" onclick="runBacktest()">Показать точность по истории</button>
+<div id="btOut" class="muted">Пока не обучено.</div>
+</section>
+
+<p class="note">Список тикеров соответствует дашборду «Акции-маятники». Модель хранится в этом браузере (localStorage). У Циан и Аэрофлота статистика вокруг дивидендных отсечек искажена.</p>
+
+<script>
+"use strict";
+const TICKERS=["VTBR","SMLT","TCSG","MOEX","ALRS","SNGSP","BANEP","RASP","HEAD","SBER","BSPBP","ZAYM","CNRU","AFLT"];
+const SESSION_START=600, SESSION_END=1125; // 10:00-18:45 МСК, минуты
+const EVAL_OFFSETS=[60,120,180,240,300,360,420,480];
+const FEATURES=["dd_open","dd_high","recovery","pos_in_range","momentum30","offset"];
+const MSK=3*3600*1000;
+const MODEL_KEY="pocket_model_v4";
+
+// ---------- каналы ----------
+async function fetchJSON(url,timeoutMs){
+  const ctrl=new AbortController();
+  const t=setTimeout(()=>ctrl.abort(),timeoutMs||25000);
+  try{
+    const r=await fetch(url,{signal:ctrl.signal,cache:"no-store"});
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    return await r.json();
+  }finally{ clearTimeout(t); }
+}
+async function netReach(url){
+  // Служебный запрос без чтения ответа: если сеть до сервера есть — браузер
+  // вернёт opaque-ответ даже при CORS-блокировке. Отличаем сеть от CORS.
+  const ctrl=new AbortController();
+  const t=setTimeout(()=>ctrl.abort(),7000);
+  try{
+    await fetch(url,{mode:"no-cors",signal:ctrl.signal,cache:"no-store"});
+    return true;
+  }catch(e){ return false; }
+  finally{ clearTimeout(t); }
+}
+async function fmtErr(e,url){
+  if(e&&e.name==="AbortError") return "сервер не отвечает (таймаут)";
+  if(e&&e.message&&e.message.startsWith("HTTP")) return e.message;
+  const reachable=url?await netReach(url):false;
+  return reachable ? "сеть до сервера есть, но запрос блокирует CORS" : "нет сети или сервер недоступен";
+}
+// Мосбиржа: 10-минутные свечи, пагинация
+async function moexCandles(sec,fromISO,toISO,host){
+  let start=0,out=[];
+  while(true){
+    const j=await fetchJSON(`${host}/engines/stock/markets/shares/boards/TQBR/securities/${sec}/candles.json?interval=10&from=${fromISO}&till=${toISO}&start=${start}`);
+    const rows=(j&&j.candles&&j.candles.data)||[];
+    out=out.concat(rows);
+    if(rows.length<5000) break;
+    start+=rows.length;
+  }
+  return out.map(r=>({ts:r[6]*1000,open:r[0],close:r[2],high:r[3],low:r[1],vol:r[5]}));
+}
+// Yahoo: 15-минутные свечи (до ~60 дней)
+async function yahooCandles(sec,rangeDays){
+  const host="https://query1.finance.yahoo.com";
+  const j=await fetchJSON(`${host}/v8/finance/chart/${sec}.ME?interval=15m&range=${rangeDays}d`);
+  const res=j&&j.chart&&j.chart.result&&j.chart.result[0];
+  if(!res||!res.timestamp) return [];
+  const q=res.indicators.quote[0];
+  const out=[];
+  for(let i=0;i<res.timestamp.length;i++){
+    if(q.open[i]==null||q.close[i]==null) continue;
+    out.push({ts:res.timestamp[i]*1000,open:q.open[i],close:q.close[i],high:q.high[i],low:q.low[i],vol:q.volume[i]||0});
+  }
+  return out;
+}
+const CHANNELS=[
+ {id:"moex1",name:"Мосбиржа iss.moex.com",url:"https://iss.moex.com",
+  test:async()=>{const c=await moexCandles("SBER",isoOff(-14),isoOff(0),"https://iss.moex.com");return `отвечает, свечей за 14 дней: ${c.length}`;},
+  load:async(t,fromISO)=>moexCandles(t,fromISO,isoOff(0),"https://iss.moex.com")},
+ {id:"moex2",name:"Мосбиржа www.moex.com",url:"https://www.moex.com",
+  test:async()=>{const c=await moexCandles("SBER",isoOff(-14),isoOff(0),"https://www.moex.com/iss");return `отвечает, свечей за 14 дней: ${c.length}`;},
+  load:async(t,fromISO)=>moexCandles(t,fromISO,isoOff(0),"https://www.moex.com/iss")},
+ {id:"yahoo",name:"Yahoo Finance (.ME)",url:"https://query1.finance.yahoo.com",
+  test:async()=>{const c=await yahooCandles("SBER",5);return `отвечает, свечей за 5 дней: ${c.length} (глубина ~60 дней)`;},
+  load:async(t,fromISO)=>yahooCandles(t,60)}
+];
+let activeChannel=null;
+async function loadCandles(t,fromISO){
+  const order=activeChannel?[activeChannel,...CHANNELS.filter(c=>c.id!==activeChannel)]:CHANNELS;
+  let lastErr=null,lastCh=null;
+  for(const ch of order){
+    try{const c=await ch.load(t,fromISO);if(c.length){activeChannel=ch.id;return {candles:c,channel:ch.name};}lastErr=new Error("пустой ответ");lastCh=ch;}
+    catch(e){lastErr=e;lastCh=ch;}
+  }
+  window.lastFailCh=lastCh;
+  throw lastErr||new Error("нет данных");
+}
+function isoOff(days){const d=new Date(Date.now()+days*86400000);return d.toISOString().slice(0,10);}
+
+// ---------- признаки ----------
+function mskParts(ts){const d=new Date(ts+MSK);return {date:d.toISOString().slice(0,10),min:d.getUTCHours()*60+d.getUTCMinutes()};}
+function buildRows(candles,ticker){
+  const byDay={};
+  for(const c of candles){const p=mskParts(c.ts);if(p.min<SESSION_START-10||p.min>SESSION_END)continue;(byDay[p.date]=byDay[p.date]||[]).push(c);}
+  const rows=[];
+  for(const day in byDay){
+    const g=byDay[day].sort((a,b)=>a.ts-b.ts);
+    if(g.length<6)continue;
+    const closeF=g[g.length-1].close,dOpen=g[0].open;
+    for(const off of EVAL_OFFSETS){
+      const upto=g.filter(c=>{const p=mskParts(c.ts);return p.min-SESSION_START<=off;});
+      if(upto.length<3)continue;
+      const p=upto[upto.length-1].close,hi=Math.max(...upto.map(c=>c.high)),lo=Math.min(...upto.map(c=>c.low));
+      if(hi<=lo||p<=0||dOpen<=0)continue;
+      const lastTs=upto[upto.length-1].ts;
+      const past=upto.filter(c=>c.ts>=lastTs-1900*1000); // окно ~30 мин
+      const p30=past.length?past[0].close:p[0];
+      rows.push({ticker,offset:off,price:p,
+        dd_open:p/dOpen-1,dd_high:p/hi-1,recovery:(p-lo)/lo,
+        pos_in_range:(p-lo)/(hi-lo),momentum30:p/p30-1,
+        label:closeF>p?1:0});
+    }
+  }
+  return rows;
+}
+function bucketKey(dd,rec){
+  const d=dd>-0.01?"<1%":dd>-0.03?"1-3%":dd>-0.05?"3-5%":">5%";
+  const r=rec<0.003?"<30%":rec<0.007?"30-70%":">70%";
+  return `падение ${d}, отскок ${r}`;
+}
+function bucketStats(data){
+  const map={};
+  for(const r of data){const k=bucketKey(r.dd_open,r.recovery);(map[k]=map[k]||{n:0,s:0});map[k].n++;map[k].s+=r.label;}
+  const out={};for(const k in map)out[k]={n:map[k].n,p:map[k].s/map[k].n};
+  return out;
+}
+// ---------- логистическая регрессия (чистый JS) ----------
+function fitModel(data){
+  if(data.length<50)return null;
+  const cols=FEATURES;
+  const mean=[],std=[];
+  for(const c of cols){const v=data.map(r=>r[c]);const m=v.reduce((a,b)=>a+b,0)/v.length;mean.push(m);std.push(Math.sqrt(v.reduce((a,b)=>a+(b-m)*(b-m),0)/v.length)||1);}
+  const X=data.map(r=>cols.map((c,i)=>((r[c]-mean[i])/std[i])));
+  const y=data.map(r=>r.label);
+  let w=new Array(cols.length).fill(0),b=0;
+  const lr=0.1,n=X.length;
+  for(let it=0;it<1500;it++){
+    const gw=new Array(cols.length).fill(0);let gb=0;
+    for(let i=0;i<n;i++){
+      let z=b;for(let j=0;j<cols.length;j++)z+=w[j]*X[i][j];
+      const p=1/(1+Math.exp(-z)),e=p-y[i];
+      for(let j=0;j<cols.length;j++)gw[j]+=e*X[i][j];
+      gb+=e;
+    }
+    for(let j=0;j<cols.length;j++)w[j]-=lr*gw[j]/n;
+    b-=lr*gb/n;
+  }
+  return {w,b,mean,std};
+}
+function predictProba(model,f){
+  let z=model.b;
+  FEATURES.forEach((c,i)=>z+=model.w[i]*((f[c]-model.mean[i])/model.std[i]));
+  return 1/(1+Math.exp(-z));
+}
+
+// ---------- состояние и UI ----------
+let model=null,stats=null,trainedAt=null;
+function setModel(m){model=m.model;stats=m.stats;trainedAt=m.trainedAt;localStorage.setItem(MODEL_KEY,JSON.stringify(m));
+  document.getElementById("trainStatus").innerHTML=`<span class="ok">Обучено ${new Date(m.trainedAt).toLocaleString("ru-RU")} на ${m.nObs} наблюдениях (${m.nDays} дней).</span>`;
+  renderBuckets();document.getElementById("btOut").textContent="Готово к проверке.";updatePredSelect();}
+function resetModel(){localStorage.removeItem(MODEL_KEY);model=stats=trainedAt=null;
+  document.getElementById("trainStatus").textContent="Модель не обучена.";
+  document.getElementById("bucketOut").textContent="Пока не обучено.";document.getElementById("btOut").textContent="Пока не обучено.";}
+(function init(){try{const s=localStorage.getItem(MODEL_KEY);if(s)setModel(JSON.parse(s));}catch(e){}TICKERS.forEach(t=>{const o=document.createElement("option");o.value=t;o.textContent=t;document.getElementById("predTicker").appendChild(o);});
+  const sel=document.getElementById("predTicker");if(sel.options.length)sel.value="CNRU";})();
+function updatePredSelect(){if(!document.getElementById("predTicker").value){const o=document.getElementById("predTicker");o.value="CNRU";}}
+
+async function runTest(){
+  const btn=document.getElementById("btnTest");btn.disabled=true;
+  const out=document.getElementById("testOut");out.innerHTML="";
+  for(const ch of CHANNELS){
+    const line=document.createElement("div");
+    line.innerHTML=`${ch.name}: <span class="wait">проверка…</span>`;out.appendChild(line);
+    try{const r=await ch.test();line.innerHTML=`${ch.name}: <span class="ok">✓ ${r}</span>`;}
+    catch(e){line.innerHTML=`${ch.name}: <span class="bad">✗ ${await fmtErr(e,ch.url)}</span>`;}
+  }
+  out.insertAdjacentHTML("beforeend",(()=>{
+      const oks=[...out.querySelectorAll(".ok")].length;
+      if(oks===0) return '<div class="bad">Ни один канал не ответил. Если в строках видно «сеть до сервера есть, но запрос блокирует CORS» — откройте эту страницу в Яндекс Браузере (там прямой канал к бирже проходит) или пришлите эти строки для разбора. Если «нет сети» — проверьте интернет.</div>';
+      return '<div class="muted">Хотя бы один канал работает — можно обучать модель.</div>';
+    })());;
+  btn.disabled=false;
+}
+
+function setStatus(ticker,status,days,obs,ch,err){
+  const tr=document.getElementById("row_"+ticker);
+  tr.innerHTML=`<td>${ticker}</td><td class="${status==="готово"?"ok":"bad"}">${status}</td><td>${days??"—"}</td><td>${obs??"—"}</td><td>${ch||"—"}</td><td class="muted">${err||""}</td>`;
+}
+
+async function train(){
+  const btn=document.getElementById("btnTrain");btn.disabled=true;
+  const depth=parseFloat(document.getElementById("depth").value);
+  document.getElementById("tbl").style.display="";
+  const tb=document.getElementById("tbody");tb.innerHTML="";
+  TICKERS.forEach(t=>{const tr=document.createElement("tr");tr.id="row_"+t;tb.appendChild(tr);setStatus(t,"загрузка…");});
+  const fromISO=isoOff(-Math.round(depth*365.25));
+  const allData=[];let nDays=0;
+  for(const t of TICKERS){
+    setStatus(t,"загрузка…");
+    try{
+      const res=await loadCandles(t,fromISO);
+      setStatus(t,"обработка…",res.candles.length,"",res.channel);
+      const rows=buildRows(res.candles,t);
+      const days=new Set(res.candles.map(c=>mskParts(c.ts).date)).size;
+      nDays+=days;
+      if(rows.length<10){setStatus(t,"ошибка",days,rows.length,res.channel,"слишком мало наблюдений");}
+      else{setStatus(t,"готово",days,rows.length,res.channel);allData.push(...rows);}
+    }catch(e){const fc=window.lastFailCh;const u=fc?fc.url:null;setStatus(t,"ошибка",null,null,fc?fc.name:activeChannel,await fmtErr(e,u));}
+  }
+  if(!allData.length){
+    document.getElementById("trainStatus").innerHTML='<span class="bad">Данные не получены ни по одному тикеру. Запустите «Тест соединения» и пришлите его строки.</span>';
+    btn.disabled=false;return;
+  }
+  model=fitModel(allData);
+  stats=bucketStats(allData);
+  trainedAt=new Date().toISOString();
+  setModel({model,stats,trainedAt,nObs:allData.length,nDays});
+  btn.disabled=false;
+}
+
+function renderBuckets(){
+  const out=document.getElementById("bucketOut");
+  const keys=Object.keys(stats).sort();
+  out.innerHTML='<table><thead><tr><th>Сценарий (падение × отскок)</th><th>Дней</th><th>Закрытие выше цены</th></tr></thead><tbody>'+
+    keys.map(k=>`<tr><td>${k}</td><td>${stats[k].n}${stats[k].n<20?' <span class="muted">(мало)</span>':''}</td><td>${(stats[k].p*100).toFixed(0)}%</td></tr>`).join("")+
+    '</tbody></table><p class="muted">Серым помечены сценарии, где статистика тонкая (n&lt;20).</p>';
+}
+
+async function predictNow(){
+  const t=document.getElementById("predTicker").value;
+  const out=document.getElementById("predOut");
+  if(!model){out.innerHTML='<span class="bad">Сначала обучите модель.</span>';return;}
+  out.textContent="Загрузка сегодняшних свечей…";
+  try{
+    const res=await loadCandles(t,isoOff(-7));
+    const byDay={};
+    res.candles.forEach(c=>{const p=mskParts(c.ts);(byDay[p.date]=byDay[p.date]||[]).push(c);});
+    const days=Object.keys(byDay).sort();
+    if(!days.length){out.innerHTML='<span class="bad">Свечей нет.</span>';return;}
+    const g=byDay[days[days.length-1]].sort((a,b)=>a.ts-b.ts);
+    const p=g[g.length-1].close,hi=Math.max(...g.map(c=>c.high)),lo=Math.min(...g.map(c=>c.low)),dOpen=g[0].open;
+    const nowMin=mskParts(g[g.length-1].ts).min-SESSION_START;
+    const off=Math.max(60,Math.min(480,Math.round(nowMin/60)*60));
+    const past=g.filter(c=>c.ts>=g[g.length-1].ts-1900*1000);
+    const p30=past.length?past[0].close:p;
+    const f={offset:off,dd_open:p/dOpen-1,dd_high:p/hi-1,recovery:(p-lo)/lo,pos_in_range:(p-lo)/(hi-lo),momentum30:p/p30-1};
+    const pr=predictProba(model,f);
+    const k=bucketKey(f.dd_open,f.recovery);
+    const bs=stats[k];
+    const pct=v=>(v*100).toFixed(1)+"%";
+    out.innerHTML=`<div class="card"><b>${t}</b> · последняя цена ${p.toFixed(2)} · день ${days[days.length-1]}, ${String(Math.floor((nowMin+SESSION_START)/60)).padStart(2,"0")}:${String((nowMin+SESSION_START)%60).padStart(2,"0")} МСК<br>
+      от открытия: ${pct(f.dd_open)} · отскок от минимума: ${pct(f.recovery)} · импульс 30 мин: ${pct(f.momentum30)}<br>
+      <span class="prob">${(pr*100).toFixed(0)}%</span> <span class="muted">— вероятность закрытия выше текущей цены (модель)</span><br>
+      Похожие дни (${k}): ${bs?`закрытие выше цены в ${(bs.p*100).toFixed(0)}% из ${bs.n} случаев`:"в истории не встречались"}</div>`;
+  }catch(e){out.innerHTML=`<span class="bad">Ошибка: ${await fmtErr(e,null)}</span>`;}
+}
+
+async function runBacktest(){
+  const out=document.getElementById("btOut");
+  if(!model){out.innerHTML='<span class="bad">Сначала обучите модель.</span>';return;}
+  out.textContent="Считаю…";
+  const fromISO=isoOff(-Math.round(parseFloat(document.getElementById("depth").value||"0.5")*365.25));
+  const all=[];
+  for(const t of TICKERS){
+    try{const res=await loadCandles(t,fromISO);all.push(...buildRows(res.candles,t));}catch(e){}
+  }
+  if(!all.length){out.innerHTML='<span class="bad">Данных нет — проверьте соединение.</span>';return;}
+  let acc=0,naive=0,n=0;
+  const byT={};
+  all.forEach(r=>{(byT[r.ticker]=byT[r.ticker]||[]).push(r);});
+  for(const t in byT){
+    const rows=byT[t];const cut=Math.floor(rows.length*0.8);
+    const test=rows.slice(cut);
+    if(!test.length)continue;
+    const maj=test.filter(r=>r.label===1).length>test.length/2?1:0;
+    let a=0,nv=0;
+    for(const r of test){
+      const f={};FEATURES.forEach((c,i)=>f[c]=r[c]);
+      const p=predictProba(model,f);
+      if((p>0.5?1:0)===r.label)a++;
+      if(maj===r.label)nv++;
+    }
+    acc+=a;n+=test.length;naive+=nv;
+  }
+  out.innerHTML=`Наблюдений в тесте: ${n}.<br>Точность модели: <b>${(acc/n*100).toFixed(1)}%</b> · наивной стратегии: <b>${(naive/n*100).toFixed(1)}%</b>.<br>
+  <span class="muted">${acc/n>naive/n+0.02?"Модель даёт прибавку над наивной — сигнал есть.":"Прибавка над наивной незначительна — сигнал слабый."} Один прогон — не приговор, сравнивайте после переобучения на другой глубине.</span>`;
+}
+</script>
+</body>
+</html>
